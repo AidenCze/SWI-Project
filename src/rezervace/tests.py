@@ -1,6 +1,7 @@
 from datetime import date, time, timedelta
 
 from django.contrib.auth.models import User
+from django.core import mail
 from django.test import TestCase
 from django.utils import timezone
 
@@ -16,6 +17,8 @@ from .models import (
 
 
 class ReservationStateTests(TestCase):
+    """Unit testy návrhového vzoru State a jeho přechodů."""
+
     def setUp(self):
         self.user = User.objects.create_user(username='employee', password='test-password')
         lot = ParkingLot.objects.create(name='Main lot', floor=0)
@@ -39,6 +42,7 @@ class ReservationStateTests(TestCase):
         self.assertTrue(reservation.confirm())
         reservation.refresh_from_db()
         self.assertIsInstance(reservation.getState(), ActiveState)
+        self.assertIsNone(reservation.locked_until)
 
     def test_active_reservation_can_be_cancelled(self):
         reservation = self.create_reservation(Reservation.State.ACTIVE)
@@ -76,6 +80,8 @@ class ReservationStateTests(TestCase):
 
 
 class ParkingAvailabilityTests(TestCase):
+    """Unit testy doménové logiky obsazenosti parkovacích míst."""
+
     def setUp(self):
         self.user = User.objects.create_user(username='employee', password='test-password')
         self.lot = ParkingLot.objects.create(name='Main lot', floor=0)
@@ -366,3 +372,210 @@ class AdministrationTests(TestCase):
         self.assertEqual(lot.spots.count(), 12)
         self.assertTrue(lot.spots.filter(number='A01', layout_row=1, layout_column=1).exists())
         self.assertTrue(lot.spots.filter(number='A12', layout_row=3, layout_column=2).exists())
+
+
+class UseCaseEndToEndTests(TestCase):
+    """Integrační testy pokrývající všechny případy užití (UC1–UC6)."""
+
+    def setUp(self):
+        self.employee = User.objects.create_user(
+            username='jan.novak@firma.cz',
+            email='jan.novak@firma.cz',
+            password='ValidPassword123!',
+        )
+        self.other_employee = User.objects.create_user(
+            username='petr.svoboda@firma.cz',
+            email='petr.svoboda@firma.cz',
+            password='ValidPassword123!',
+        )
+        self.admin = User.objects.create_user(
+            username='admin@firma.cz',
+            email='admin@firma.cz',
+            password='AdminPassword123!',
+            is_staff=True,
+        )
+        self.lot = ParkingLot.objects.create(name='Severní parkoviště', floor=0)
+        self.spot_a1 = ParkingSpot.objects.create(lot=self.lot, number='A01', layout_row=1, layout_column=1)
+        self.spot_a2 = ParkingSpot.objects.create(lot=self.lot, number='A02', layout_row=1, layout_column=2)
+        self.target_date = date.today() + timedelta(days=1)
+
+    # --- UC1: Přihlášení do systému ---
+    def test_uc1_login_success_and_invalid_credentials(self):
+        # Neúspěšné přihlášení se špatným heslem
+        bad_response = self.client.post('/login/', {
+            'username': 'jan.novak@firma.cz',
+            'password': 'WrongPassword',
+        })
+        self.assertEqual(bad_response.status_code, 200)
+        self.assertFalse(bad_response.wsgi_request.user.is_authenticated)
+
+        # Úspěšné přihlášení
+        ok_response = self.client.post('/login/', {
+            'username': 'jan.novak@firma.cz',
+            'password': 'ValidPassword123!',
+        })
+        self.assertEqual(ok_response.status_code, 302)
+        self.assertTrue(ok_response.wsgi_request.user.is_authenticated)
+
+    def test_uc1_anonymous_user_redirected_to_login(self):
+        response = self.client.get('/dashboard/')
+        self.assertEqual(response.status_code, 302)
+        self.assertIn('/login/', response.url)
+
+    # --- UC2: Rezervace parkovacího místa ---
+    def test_uc2_create_reservation_end_to_end(self):
+        self.client.login(username='jan.novak@firma.cz', password='ValidPassword123!')
+
+        # Krok 1: Dočasný zámek místa (PendingState)
+        lock_res = self.client.post('/reservations/lock/', {
+            'spot': self.spot_a1.id,
+            'date': self.target_date.isoformat(),
+            'start_time': '08:00',
+            'end_time': '16:00',
+        })
+        self.assertEqual(lock_res.status_code, 200)
+        self.assertEqual(Reservation.objects.filter(state_code=Reservation.State.PENDING).count(), 1)
+
+        # Krok 2: Potvrzení formuláře (přechod do ActiveState)
+        create_res = self.client.post('/reservations/new/', {
+            'date': self.target_date.isoformat(),
+            'start_time': '08:00',
+            'end_time': '16:00',
+            'spot': self.spot_a1.id,
+        })
+        self.assertEqual(create_res.status_code, 302)
+        self.assertEqual(create_res.url, '/dashboard/')
+
+        reservation = Reservation.objects.get(user=self.employee, spot=self.spot_a1)
+        self.assertEqual(reservation.state_code, Reservation.State.ACTIVE)
+        self.assertIsInstance(reservation.getState(), ActiveState)
+        self.assertIsNone(reservation.locked_until)
+
+    def test_uc2_reject_invalid_time_range_and_move_existing_user_reservation(self):
+        self.client.login(username='jan.novak@firma.cz', password='ValidPassword123!')
+
+        # 1. Neplatný časový rozsah (Od >= Do) -> vrátí formulář s chybou (200)
+        invalid_time = self.client.post('/reservations/new/', {
+            'date': self.target_date.isoformat(),
+            'start_time': '16:00',
+            'end_time': '08:00',
+            'spot': self.spot_a1.id,
+        })
+        self.assertEqual(invalid_time.status_code, 200)
+        self.assertEqual(Reservation.objects.count(), 0)
+
+        # 2. Platná první rezervace na místo A01
+        existing = Reservation.objects.create(
+            user=self.employee,
+            spot=self.spot_a1,
+            date=self.target_date,
+            start_time=time(8, 0),
+            end_time=time(16, 0),
+            state_code=Reservation.State.ACTIVE,
+        )
+
+        # 3. Výběr jiného místa A02 ve stejném čase -> přesune stávající rezervaci (302)
+        move_res = self.client.post('/reservations/new/', {
+            'date': self.target_date.isoformat(),
+            'start_time': '08:00',
+            'end_time': '16:00',
+            'spot': self.spot_a2.id,
+        })
+        self.assertEqual(move_res.status_code, 302)
+        self.assertEqual(Reservation.objects.filter(user=self.employee).count(), 1)
+        existing.refresh_from_db()
+        self.assertEqual(existing.spot, self.spot_a2)
+        self.assertTrue(self.spot_a1.isAvailable(self.target_date, time(8, 0), time(16, 0)))
+
+    # --- UC3: Zrušení rezervace ---
+    def test_uc3_employee_can_cancel_own_reservation_but_not_others(self):
+        reservation = Reservation.objects.create(
+            user=self.employee,
+            spot=self.spot_a1,
+            date=self.target_date,
+            start_time=time(8, 0),
+            end_time=time(16, 0),
+            state_code=Reservation.State.ACTIVE,
+        )
+
+        # Cizí uživatel nesmí rezervaci zrušit (404)
+        self.client.login(username='petr.svoboda@firma.cz', password='ValidPassword123!')
+        forbidden_res = self.client.post(f'/reservations/{reservation.id}/delete/')
+        self.assertEqual(forbidden_res.status_code, 404)
+        reservation.refresh_from_db()
+        self.assertEqual(reservation.state_code, Reservation.State.ACTIVE)
+
+        # Vlastník rezervaci úspěšně zruší (Soft Delete -> CancelledState)
+        self.client.login(username='jan.novak@firma.cz', password='ValidPassword123!')
+        ok_res = self.client.post(f'/reservations/{reservation.id}/delete/')
+        self.assertEqual(ok_res.status_code, 302)
+        reservation.refresh_from_db()
+        self.assertEqual(reservation.state_code, Reservation.State.CANCELLED)
+        self.assertIsInstance(reservation.getState(), CancelledState)
+
+    # --- UC4: Přidání zaměstnance ---
+    def test_uc4_reject_duplicate_email_and_non_staff_access(self):
+        # Běžný zaměstnanec nemá přístup
+        self.client.login(username='jan.novak@firma.cz', password='ValidPassword123!')
+        denied = self.client.post('/manage/users/add/', {'email': 'novy@firma.cz'})
+        self.assertEqual(denied.status_code, 302)
+
+        # Správce zadá duplicitní e-mail
+        self.client.login(username='admin@firma.cz', password='AdminPassword123!')
+        duplicate = self.client.post('/manage/users/add/', {'email': 'jan.novak@firma.cz'})
+        self.assertEqual(duplicate.status_code, 200)
+        self.assertEqual(User.objects.filter(email='jan.novak@firma.cz').count(), 1)
+
+    # --- UC5: Odebrání zaměstnance ---
+    def test_uc5_admin_deletes_employee_and_releases_future_reservations(self):
+        future_res = Reservation.objects.create(
+            user=self.employee,
+            spot=self.spot_a1,
+            date=self.target_date,
+            start_time=time(8, 0),
+            end_time=time(16, 0),
+            state_code=Reservation.State.ACTIVE,
+        )
+        self.client.login(username='admin@firma.cz', password='AdminPassword123!')
+
+        # Správce nemůže smazat sám sebe
+        self_delete = self.client.post(f'/manage/users/{self.admin.id}/delete/')
+        self.assertEqual(self_delete.status_code, 302)
+        self.assertTrue(User.objects.filter(pk=self.admin.id).exists())
+
+        # Správce odebere zaměstnance -> účet zmizí a budoucí rezervace jsou uvolněny
+        delete_res = self.client.post(f'/manage/users/{self.employee.id}/delete/')
+        self.assertEqual(delete_res.status_code, 302)
+        self.assertFalse(User.objects.filter(pk=self.employee.id).exists())
+        self.assertFalse(Reservation.objects.filter(pk=future_res.id).exists())
+        self.assertTrue(self.spot_a1.isAvailable(self.target_date, time(8, 0), time(16, 0)))
+
+    # --- UC6: Správa všech rezervací ---
+    def test_uc6_admin_filters_and_cancels_any_reservation_with_email(self):
+        reservation = Reservation.objects.create(
+            user=self.employee,
+            spot=self.spot_a1,
+            date=self.target_date,
+            start_time=time(8, 0),
+            end_time=time(16, 0),
+            state_code=Reservation.State.ACTIVE,
+        )
+        self.client.login(username='admin@firma.cz', password='AdminPassword123!')
+
+        # Filtrování v přehledu všech rezervací
+        list_res = self.client.get('/manage/reservations/', {
+            'q': 'jan.novak',
+            'state': Reservation.State.ACTIVE,
+        })
+        self.assertEqual(list_res.status_code, 200)
+        self.assertContains(list_res, 'A01')
+
+        # Zrušení rezervace správcem a kontrola odchozího e-mailu
+        cancel_res = self.client.post(f'/manage/reservations/{reservation.id}/delete/')
+        self.assertEqual(cancel_res.status_code, 302)
+
+        reservation.refresh_from_db()
+        self.assertEqual(reservation.state_code, Reservation.State.CANCELLED)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ['jan.novak@firma.cz'])
+        self.assertIn('A01', mail.outbox[0].body)
