@@ -137,12 +137,3 @@ Před zahájením manuálního testování spusťte vývojový server (`python3 
 | 1 | Otevřít `/manage/reservations/` a zadat filtr podle e-mailu a stavu | Hledat: `petr.svoboda`<br>Stav: `Aktivní` | V tabulce zůstanou vyfiltrované pouze aktivní rezervace Petra Svobody. | | [ ] PASS<br>[ ] FAIL |
 | 2 | Kliknout na **Zrušit rezervaci** u vybraného záznamu | — | Zobrazí se hláška *„Rezervace byla zrušena a uživatel informován.“* Stav se změní na **Zrušená**. | | [ ] PASS<br>[ ] FAIL |
 | 3 | Ověřit odchozí notifikaci (v konzoli serveru při `console.EmailBackend`) | — | V terminálu se vypíše odeslaný e-mail adresovaný na `petr.svoboda@firma.cz` s informací o zrušení místa `A02`. | | [ ] PASS<br>[ ] FAIL |
-
----
-
-## 3. Souhrnný protokol o provedení UAT
-
-* **Datum testování:** `____. ____. 2026`
-* **Testoval:** `Pavel Michenka`
-* **Prostředí:** `Ubuntu 24.04 / Python 3 / Django / Prohlížeč Firefox`
-* **Celkový výsledek:** `[ ] Schváleno bez závad` / `[ ] Schváleno s drobnými výhradami`
