@@ -1,4 +1,4 @@
-# Testování systému a testovací scénáře (ParkSys)
+# Testování systému a testovací scénáře 
 
 
 
